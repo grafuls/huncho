@@ -340,7 +340,7 @@ async fn short_requests_run_before_long_prefills_finish_and_keep_admission_bound
     .await;
     assert_eq!(
         send(state.clone(), body("overflow")).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::from_u16(529).unwrap()
     );
     let health = huncho_api::router(state.clone())
         .oneshot(Request::get("/health").body(Body::empty()).unwrap())
@@ -459,7 +459,7 @@ async fn cooperative_question_groups_keep_fairness_physical_metrics_and_parent_o
     .await;
     assert_eq!(
         send(state.clone(), body("overflow")).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::from_u16(529).unwrap()
     );
     control.release();
     let (a, a_body) = long.await.unwrap();

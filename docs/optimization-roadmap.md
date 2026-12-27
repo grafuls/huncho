@@ -840,7 +840,7 @@ Prepared-prompt reuse also has a release CPU pilot on the pinned two-layer Kev f
 ### Bounded serving foundation
 
 - O06, first portion: release the model-registry lock before inference; use a bounded per-model admission gate and Tokio blocking execution. Waiting requests suspend asynchronously. One complete evaluation runs per served model at a time.
-- `--max-queued-per-model` / `HUNCHO_MAX_QUEUED_PER_MODEL` defaults to 32 waiting requests, excluding the running request. Zero disables waiting. Overload returns HTTP 503 with `queue_full`.
+- `--max-queued-per-model` / `HUNCHO_MAX_QUEUED_PER_MODEL` defaults to 32 waiting requests, excluding the running request. Zero disables waiting. Overload returns HTTP 529 with `detail.code == "queue_full"`.
 - Running jobs own admission/execution permits after HTTP cancellation. Canceled waiting jobs release admission and do not execute.
 - Metrics separate admitted requests, waiting requests, model-slot queue wait and engine evaluation time. Token counters now count submitted forward/prefill positions, including failed attempts and jobs whose HTTP callers disconnect. Wire `usage.input_tokens` retains logical prompt usage. Native fork/batch and reused-prefix counters describe actual engine operations.
 - Tests on a single Tokio worker verify health responsiveness, registry write access, bounded overload, queued cancellation and running-job cancellation.

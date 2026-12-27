@@ -43,6 +43,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 bytes = "1"
 futures = "0.3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zstd = "0.13"
+serde_path_to_error = "0.1"
+http-body-util = "0.1"
 
 [profile.release]
 lto = "thin"

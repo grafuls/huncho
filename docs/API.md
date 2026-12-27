@@ -88,20 +88,79 @@ The response shape is strictly Jev-shaped by default:
 
 `huncho` is prefill-only, so `output_tokens` is always `0`.
 
+### Request encoding and limits
+
+- The request body must be JSON (`Content-Type: application/json`; media-type
+  parameters are allowed). Any other content type returns `415`.
+- `Content-Encoding` may be absent, or a single `gzip`, `x-gzip`, or `zstd`
+  layer. Any other or layered encoding returns `415`.
+- The body is limited to 32 MiB, both compressed and decompressed. Exceeding
+  either limit returns `413`.
+- Bodies must be valid UTF-8 without a byte-order mark and valid JSON. Malformed
+  compression, invalid UTF-8, a BOM, malformed JSON, non-finite numbers, and
+  nesting deeper than 64 levels in `state`, `instructions`, or `criteria` return
+  `400`.
+
 ### Errors
+
+Every non-2xx response that reaches the API carries a top-level `detail` field
+and `Content-Type: application/json`. The envelope follows the TypeSafe/Pydantic
+error contract.
 
 | Status | Meaning |
 |---|---|
-| `400` | Malformed request (bad state/instructions, validation failure). |
+| `400` | Request-rule violation: malformed JSON/compression, invalid UTF-8 or BOM, nesting too deep, non-finite numbers, unsupported `images`/`videos`, or an unsupported server/model configuration. |
 | `401` | Missing or invalid bearer token (when auth is configured). |
-| `422` | Unknown model name, or a package/backend validation failure. |
-| `500` | Backend or calibration failure. |
+| `413` | Request body exceeds the 32 MiB limit (compressed or decompressed). |
+| `415` | Unsupported `Content-Encoding` or `Content-Type`. |
+| `422` | Validation failure or unknown model. `detail` is an array of field issues. |
+| `429` | Per-client rate limit exceeded (when `--rate-limit-per-minute` is set). |
+| `500` | Internal backend, calibration, conformance, or I/O failure. |
+| `503` | Model unavailable, unqualified, or a loading failure. |
+| `529` | Model inference queue is full (overloaded). |
 
-Errors use a structured body:
+Non-validation errors use an object `detail` with a stable machine-readable
+code and a human message:
 
 ```json
-{ "error": { "code": "model_not_found", "message": "unknown model `nope`" } }
+{ "detail": { "code": "queue_full", "message": "model inference queue is full" } }
 ```
+
+Validation failures return `422` with `detail` as an array of issue objects:
+
+```json
+{
+  "detail": [
+    {
+      "loc": ["body", "model"],
+      "msg": "unknown model `nope`",
+      "type": "model_not_found",
+      "ctx": { "code": "model_not_found" }
+    }
+  ]
+}
+```
+
+Each item has `loc` (the offending field path; string map keys and integer array
+indices), `msg`, `type` (`missing`, `type_error`, `value_error`, or
+`model_not_found`), and optional `ctx` carrying `ctx.code` with huncho's stable
+code (`invalid_request`, `model_not_found`, `invalid_package`). Unknown models
+are reported as a validation issue on `["body", "model"]` to preserve the Jev
+422 contract.
+
+All other non-2xx responses, including `404` and `405` fallbacks, also use the
+`detail` object envelope. `429` responses include a `Retry-After` header in
+seconds. Clients should retry `429` and `529` with exponential backoff; other
+`5xx` responses are also retryable.
+
+The stock TypeSafe Python SDK maps these responses to its exception classes:
+`400` → `TypeSafeBadRequestError`, `401` → `TypeSafeAuthenticationError`,
+`422` → `TypeSafeUnprocessableEntityError`, `429` → `TypeSafeRateLimitError`,
+and `500`/`529` → `TypeSafeInternalServerError` (with `5xx` retries per
+`RetryPolicy`).
+
+> Note: the hosted TypeSafe API currently answers an unauthenticated request
+> with `403`; huncho keeps `401` (see Auth below) per its own API requirement.
 
 ## Engine extensions (API-05)
 
@@ -173,6 +232,12 @@ requests, including CORS preflights, are answered by the CORS layer without a
 token, with the same empty `200` for every path.
 Token comparison is constant-time. Without a configured token, every route is
 open.
+
+A `401` response uses the `detail` envelope with `detail.code ==
+"unauthorized"`. When `--rate-limit-per-minute` is configured, authentication
+runs first, then the per-client fixed-window limiter returns `429` with
+`detail.code == "rate_limited"` and `Retry-After` before the body is read.
+Clients are keyed by peer address, else bearer-token hash, else `anonymous`.
 
 ## Metrics (API-04, P1)
 

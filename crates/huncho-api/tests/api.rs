@@ -121,6 +121,7 @@ fn state(auth_token: Option<&str>) -> Arc<AppState> {
         batch_wait_ms: 2,
         candidate_readout: false,
         require_qualified: false,
+        rate_limit_per_minute: 0,
     };
     Arc::new(AppState::new(config, registry, Metrics::new()))
 }
@@ -215,7 +216,7 @@ async fn lazy_http_auth_validation_and_idle_batch_workers_preserve_residency_lim
         false,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(loads.load(Ordering::SeqCst), 0);
     let (first, second) = tokio::join!(
         send(
@@ -471,6 +472,28 @@ async fn send_raw(
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
+async fn send_parts(
+    state: Arc<AppState>,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Body,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let app = router_with_state(state);
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let req = builder.body(body).unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, headers, bytes.to_vec())
+}
+
 fn choice_request() -> Value {
     json!({
         "state": "The customer wants a refund because the shoes are too small.",
@@ -500,7 +523,7 @@ async fn rejects_media_instead_of_silently_discarding_it() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"]["code"], "unsupported_media");
+        assert_eq!(body["detail"]["code"], "unsupported_media");
     }
 }
 
@@ -785,7 +808,10 @@ async fn unknown_model_returns_422() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(body["error"]["code"], "model_not_found");
+    let detail = body["detail"].as_array().expect("validation detail array");
+    assert_eq!(detail[0]["loc"], json!(["body", "model"]));
+    assert_eq!(detail[0]["type"], "model_not_found");
+    assert_eq!(detail[0]["ctx"]["code"], "model_not_found");
 }
 
 #[tokio::test]
@@ -870,7 +896,7 @@ async fn every_route_requires_the_configured_token() {
                 .await
                 .unwrap();
             let error: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(error["error"]["code"], "unauthorized");
+            assert_eq!(error["detail"]["code"], "unauthorized");
         }
         assert_eq!(s.metrics.tokens_prefilled.get(), 0);
         let response = router_with_state(s.clone())
@@ -1408,7 +1434,7 @@ async fn cross_request_cancellation_retains_running_capacity_and_discards_queued
         )
         .await
         .0,
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::from_u16(529).unwrap()
     );
     assert_eq!(
         send(state.clone(), Method::GET, "/health", None, None, false)
@@ -1477,7 +1503,7 @@ async fn preparation_overlaps_execution_and_bounds_ready_requests() {
         false,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::from_u16(529).unwrap());
     ready.abort();
     assert!(ready.await.unwrap_err().is_cancelled());
     wait_for(|| {
@@ -1591,7 +1617,7 @@ async fn canceled_blocking_preparation_retains_admission_and_submits_no_forward(
         false,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::from_u16(529).unwrap());
     drop(release);
     wait_for(|| state.metrics.queue_depth.get() == 0).await;
     assert_eq!(state.metrics.questions_prepared.get(), 1);
@@ -1646,8 +1672,8 @@ async fn slow_inference_keeps_health_registry_and_overload_responsive_after_canc
         false,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"]["code"], "queue_full");
+    assert_eq!(status, StatusCode::from_u16(529).unwrap());
+    assert_eq!(body["detail"]["code"], "queue_full");
     active.abort();
     assert!(active.await.unwrap_err().is_cancelled());
     // The running blocking job owns its permits even after the HTTP future dies.
@@ -1661,7 +1687,7 @@ async fn slow_inference_keeps_health_registry_and_overload_responsive_after_canc
         false,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::from_u16(529).unwrap());
     drop(release);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while state.metrics.queue_depth.get() != 0 {
@@ -1723,7 +1749,7 @@ async fn queued_request_cancellation_releases_admission_without_running_inferenc
         false,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::from_u16(529).unwrap());
     waiting.abort();
     assert!(waiting.await.unwrap_err().is_cancelled());
     assert_eq!(state.metrics.requests_waiting.get(), 0);
@@ -1825,8 +1851,8 @@ async fn inflight_sharing_preserves_auth_extensions_admission_and_exact_answers(
         false,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"]["code"], "queue_full");
+    assert_eq!(status, StatusCode::from_u16(529).unwrap());
+    assert_eq!(body["detail"]["code"], "queue_full");
     drop(release);
     let (status, original) = first.await.unwrap();
     assert_eq!(status, StatusCode::OK);
@@ -2038,7 +2064,7 @@ async fn coalesced_failures_keep_the_error_contract_and_are_retried() {
     drop(release);
     let original = first.await.unwrap();
     assert_eq!(original.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(original.1["error"]["code"], "backend_error");
+    assert_eq!(original.1["detail"]["code"], "backend_error");
     assert_eq!(original, follower.await.unwrap());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(
@@ -2178,7 +2204,7 @@ async fn replica_jobs_overlap_without_releasing_running_capacity_on_http_cancell
         )
         .await
         .0,
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::from_u16(529).unwrap()
     );
     queued.abort();
     let _ = queued.await;
@@ -2205,7 +2231,7 @@ async fn replica_jobs_overlap_without_releasing_running_capacity_on_http_cancell
         )
         .await
         .0,
-        StatusCode::SERVICE_UNAVAILABLE
+        StatusCode::from_u16(529).unwrap()
     );
     drop(release);
     let (status, result) = second.await.unwrap();
@@ -2247,6 +2273,348 @@ async fn replica_jobs_overlap_without_releasing_running_capacity_on_http_cancell
         .0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn error_responses_use_typesafe_detail_json_and_fallbacks() {
+    let s = state(Some("secret"));
+    let (status, headers, bytes) =
+        send_parts(s.clone(), Method::GET, "/v1/models", &[], Body::empty()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(headers.get("www-authenticate").unwrap(), "Bearer");
+    assert_eq!(headers.get("content-type").unwrap(), "application/json");
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["detail"]["code"], "unauthorized");
+    assert!(body["detail"]["message"].is_string());
+
+    let (status, headers, bytes) = send_parts(
+        s.clone(),
+        Method::GET,
+        "/v1/unknown",
+        &[("authorization", "Bearer secret")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers.get("content-type").unwrap(), "application/json");
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["detail"]["code"], "not_found");
+
+    let (status, headers, bytes) = send_parts(
+        s,
+        Method::POST,
+        "/health",
+        &[("authorization", "Bearer secret")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers.get("content-type").unwrap(), "application/json");
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["detail"]["code"], "method_not_allowed");
+}
+
+#[tokio::test]
+async fn validation_errors_report_typesafe_locations() {
+    let cases = [
+        (
+            json!({"state": "x", "questions": {}}),
+            vec!["body", "model"],
+            "missing",
+        ),
+        (
+            json!({"state": 7, "model": "mock-laya", "questions": {
+                "department": {"type": "choice", "instructions": "Which team?", "criteria": {"returns": "refund"}}
+            }}),
+            vec!["body", "state"],
+            "type_error",
+        ),
+        (
+            json!({"state": "x", "model": "mock-laya", "questions": []}),
+            vec!["body", "questions"],
+            "type_error",
+        ),
+        (
+            json!({"state": "x", "model": "mock-laya", "questions": {
+                "urgency": {"type": "bogus", "instructions": "pick"}
+            }}),
+            vec!["body", "questions", "urgency", "type"],
+            "value_error",
+        ),
+        (
+            json!({"state": "x", "model": "mock-laya", "questions": {
+                "flag": {"type": "noul", "instructions": 3}
+            }}),
+            vec!["body", "questions", "flag", "instructions"],
+            "type_error",
+        ),
+        (
+            json!({"state": "x", "model": "mock-laya", "questions": {
+                "severity": {"type": "score", "instructions": "rate", "criteria": ["only"]}
+            }}),
+            vec!["body", "questions", "severity", "criteria"],
+            "value_error",
+        ),
+    ];
+    for (request, expected_loc, expected_type) in cases {
+        let (status, headers, bytes) = send_parts(
+            state(None),
+            Method::POST,
+            "/v1/systemone",
+            &[("content-type", "application/json")],
+            Body::from(request.to_string()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "request: {request}"
+        );
+        assert_eq!(headers.get("content-type").unwrap(), "application/json");
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let detail = body["detail"].as_array().expect("validation detail array");
+        assert!(!detail.is_empty());
+        assert_eq!(detail[0]["loc"], json!(expected_loc), "request: {request}");
+        assert_eq!(detail[0]["type"], expected_type, "request: {request}");
+        assert!(detail[0]["msg"].is_string());
+        assert_eq!(detail[0]["ctx"]["code"], "invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn request_rule_violations_return_400_detail_objects() {
+    let valid = choice_request().to_string();
+    let mut deep_state = Value::String("leaf".into());
+    for _ in 0..65 {
+        deep_state = json!({"n": deep_state});
+    }
+    let deep_request = json!({
+        "state": deep_state,
+        "model": "mock-laya",
+        "questions": {
+            "department": {
+                "type": "choice",
+                "instructions": "Which team?",
+                "criteria": {"returns": "refund"}
+            }
+        }
+    })
+    .to_string();
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(valid.as_bytes());
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "malformed JSON",
+            valid.as_bytes()[..valid.len() - 1].to_vec(),
+        ),
+        ("UTF-8 BOM", bom),
+        ("invalid UTF-8", vec![0xFF, 0xFE, 0xFD]),
+        ("nesting depth", deep_request.into_bytes()),
+        (
+            "non-finite number",
+            valid
+                .replace("\"state\":\"", "\"state\":1e400,\"x\":\"")
+                .into_bytes(),
+        ),
+        ("malformed gzip", b"not gzip".to_vec()),
+        ("malformed zstd", b"not zstd".to_vec()),
+    ];
+    for (label, bytes) in cases {
+        let encoding = match label {
+            "malformed gzip" => Some(("content-encoding", "gzip")),
+            "malformed zstd" => Some(("content-encoding", "zstd")),
+            _ => None,
+        };
+        let mut headers = vec![("content-type", "application/json")];
+        if let Some(encoding) = encoding {
+            headers.push(encoding);
+        }
+        let (status, response_headers, out) = send_parts(
+            state(None),
+            Method::POST,
+            "/v1/systemone",
+            &headers,
+            Body::from(bytes),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+        assert_eq!(
+            response_headers.get("content-type").unwrap(),
+            "application/json",
+            "{label}"
+        );
+        let body: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(body["detail"]["code"], "invalid_request", "{label}");
+    }
+}
+
+#[tokio::test]
+async fn content_type_encoding_and_size_limits_return_413_and_415() {
+    let valid = choice_request().to_string();
+    let cases = [
+        ("missing content type", None, None, "unsupported_media_type"),
+        (
+            "wrong content type",
+            Some("text/plain"),
+            None,
+            "unsupported_media_type",
+        ),
+        (
+            "unsupported encoding",
+            Some("application/json"),
+            Some("br"),
+            "unsupported_content_encoding",
+        ),
+        (
+            "multiple encodings",
+            Some("application/json"),
+            Some("gzip, zstd"),
+            "unsupported_content_encoding",
+        ),
+        (
+            "repeated encodings",
+            Some("application/json"),
+            Some("gzip, gzip"),
+            "unsupported_content_encoding",
+        ),
+    ];
+    for (label, content_type, encoding, code) in cases {
+        let mut headers = Vec::new();
+        if let Some(content_type) = content_type {
+            headers.push(("content-type", content_type));
+        }
+        if let Some(encoding) = encoding {
+            headers.push(("content-encoding", encoding));
+        }
+        let (status, _, bytes) = send_parts(
+            state(None),
+            Method::POST,
+            "/v1/systemone",
+            &headers,
+            Body::from(valid.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{label}");
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["detail"]["code"], code, "{label}");
+    }
+
+    let oversized = (32 * 1024 * 1024 + 1).to_string();
+    let (status, _, bytes) = send_parts(
+        state(None),
+        Method::POST,
+        "/v1/systemone",
+        &[
+            ("content-type", "application/json"),
+            ("content-length", &oversized),
+        ],
+        Body::from(valid.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["detail"]["code"], "payload_too_large");
+
+    // A small compressed body that expands past 32 MiB is rejected on the
+    // decompressed size as well.
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder
+        .write_all(&vec![b' '; 32 * 1024 * 1024 + 64])
+        .unwrap();
+    let bomb = encoder.finish().unwrap();
+    let (status, _, bytes) = send_parts(
+        state(None),
+        Method::POST,
+        "/v1/systemone",
+        &[
+            ("content-type", "application/json"),
+            ("content-encoding", "gzip"),
+        ],
+        Body::from(bomb),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["detail"]["code"], "payload_too_large");
+}
+
+#[tokio::test]
+async fn gzip_x_gzip_and_zstd_bodies_decode() {
+    use std::io::Write as _;
+    let body = choice_request().to_string();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(body.as_bytes()).unwrap();
+    let gzip = gzip.finish().unwrap();
+    let zstd = zstd::stream::encode_all(body.as_bytes(), 3).unwrap();
+    let cases = [("gzip", gzip.clone()), ("x-gzip", gzip), ("zstd", zstd)];
+    for (encoding, payload) in cases {
+        let (status, _, bytes) = send_parts(
+            state(None),
+            Method::POST,
+            "/v1/systemone",
+            &[
+                ("content-type", "application/json; charset=utf-8"),
+                ("content-encoding", encoding),
+            ],
+            Body::from(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{encoding}");
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["answers"]["department"].is_object(), "{encoding}");
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_returns_429_with_retry_after() {
+    let mut registry = ModelRegistry::new();
+    registry.insert("mock-laya", mock_engine("mock-laya"));
+    let config = ServerConfig {
+        auth_token: Some("secret".into()),
+        rate_limit_per_minute: 2,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(config, registry, Metrics::new()));
+    let body = choice_request().to_string();
+    for _ in 0..2 {
+        let (status, _, _) = send_parts(
+            state.clone(),
+            Method::POST,
+            "/v1/systemone",
+            &[
+                ("content-type", "application/json"),
+                ("authorization", "Bearer secret"),
+            ],
+            Body::from(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, headers, bytes) = send_parts(
+        state,
+        Method::POST,
+        "/v1/systemone",
+        &[
+            ("content-type", "application/json"),
+            ("authorization", "Bearer secret"),
+        ],
+        Body::from(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = headers
+        .get("retry-after")
+        .expect("Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after));
+    assert_eq!(headers.get("content-type").unwrap(), "application/json");
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["detail"]["code"], "rate_limited");
 }
 
 #[test]
