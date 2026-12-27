@@ -16,6 +16,10 @@ pub struct ServerConfig {
     /// Maximum waiting requests per model, excluding the running evaluation.
     /// Zero allows one running request and rejects all concurrent admissions.
     pub max_queued_per_model: u16,
+    /// Optional per-client fixed-window rate limit in requests per minute.
+    /// Zero disables rate limiting. Clients are keyed by peer address, else by
+    /// the bearer-token hash, else `anonymous`; exceeded requests return 429.
+    pub rate_limit_per_minute: u32,
     /// Maximum requests preparing or holding prepared prompts per model.
     /// Zero disables preprocessing overlap; running work releases its slot.
     pub max_prepared_per_model: u16,
@@ -62,6 +66,7 @@ impl Default for ServerConfig {
             metrics: true,
             default_extensions: false,
             max_queued_per_model: 32,
+            rate_limit_per_minute: 0,
             max_prepared_per_model: 0,
             coalesce_bytes: 0,
             prefix_cache: false,

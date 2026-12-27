@@ -134,7 +134,7 @@ all actual replicas before admission and after inference/coalescing. In the
 default trial mode, unqualified profiles serve with an honest status (log
 warning, `/health` and `/v1/models` readout, `extensions.qualification`);
 under `--require-qualified` they return 503
-with `model_unqualified`, including when an exact response is retained.
+with `detail.code == "model_unqualified"`, including when an exact response is retained.
 Lazy residency always requires a fresh labeled golden, in either mode.
 Programmatic HTTP applications use each actual handle's `serving_options` and
 `serving_cross_request_max_requests` after creating `AppState`, then qualify

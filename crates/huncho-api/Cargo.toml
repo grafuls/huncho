@@ -21,3 +21,7 @@ prometheus.workspace = true
 tracing.workspace = true
 bytes.workspace = true
 futures.workspace = true
+flate2.workspace = true
+zstd.workspace = true
+serde_path_to_error.workspace = true
+http-body-util.workspace = true

@@ -195,7 +195,8 @@ huncho serve --model ./models/laya
 | `--backend` | Optional override: `auto` (default), `onnx`, `candle`, `clef`, or `mock`. |
 | `--dtype` | Override the model-specific default precision. |
 | `--extensions` | Enable engine extensions by default (API-05). |
-| `--max-queued-per-model` | Waiting requests per model, excluding the running request; defaults to 32. Overload returns HTTP 503. |
+| `--max-queued-per-model` | Waiting requests per model, excluding the running request; defaults to 32. Overload returns HTTP 529 with `detail.code == "queue_full"`. Also `HUNCHO_MAX_QUEUED_PER_MODEL`. |
+| `--rate-limit-per-minute` | Optional per-client fixed-window request limit per minute; defaults to 0 (disabled). Exceeded requests return HTTP 429 with `Retry-After`. Also `HUNCHO_RATE_LIMIT_PER_MINUTE`. |
 | `--replicas` | CPU contexts per model, 1–8 (default 1); also `HUNCHO_REPLICAS`. Shares weights; every context needs complete labeled startup qualification. |
 | `--max-prepared-per-model` | Optional F1–F4 preparation/ready slots per model; defaults to zero. Also `HUNCHO_MAX_PREPARED_PER_MODEL`. Requires startup qualification. |
 | `--result-cache-bytes` | Optional per-model exact-result retention budget; defaults to zero. Also `HUNCHO_RESULT_CACHE_BYTES`. |
@@ -357,7 +358,7 @@ are charged against the budget, with at most 1,024 active keys; oversized/full
 tables bypass sharing. This bounds retained metadata rather than response
 memory or allocator RSS. No inference arithmetic or temperature changes.
 Every caller passes authentication/validation and consumes admission capacity,
-so a full queue still returns HTTP 503 for identical requests. One caller's
+so a full queue still returns HTTP 529 (`queue_full`) for identical requests. One caller's
 cancellation leaves other waiters intact; when every caller cancels, queued
 work is abandoned. Running blocking work keeps its permits until completion.
 This is duplicate suppression, not cross-request tensor batching. It retains
@@ -1185,7 +1186,7 @@ including all replicas in each group. Cold loads for one model share a worker,
 with at most `max_queued_per_model + replicas` waiting callers. Canceling HTTP
 waiters releases their waiting capacity but retains the worker's model slot
 until loading/qualification finishes. If every slot is busy/loading, new cold
-requests return 503. Capacity pressure evicts the least recently accessed idle
+requests return 503 (`model_unavailable`). Capacity pressure evicts the least recently accessed idle
 group. `--idle-evict-secs` (default 300) also evicts groups after that interval
 since last access, provided no caller, preparation/execution job, admission
 permit or external engine reference owns them. Idle batch workers hold weak

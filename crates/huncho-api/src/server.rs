@@ -112,9 +112,12 @@ pub async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
         })
     });
     tracing::info!("huncho listening on {bind}");
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
     drop(eviction);
     result?;
     tracing::info!("huncho shutdown complete");

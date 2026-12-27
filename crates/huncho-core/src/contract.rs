@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, LocationSegment, Result, ValidationIssue};
 
 /// Maximum number of options for a Choice question (Jev contract).
 pub const MAX_CHOICE_OPTIONS: usize = 255;
@@ -167,69 +167,96 @@ impl Question {
 }
 
 impl SystemOneRequest {
-    /// Validate the request against the Jev contract.
+    /// Validate the request against the Jev contract, returning every issue
+    /// with the request path that caused it.
     ///
     /// Enforces: state is string/object/array; instructions are never null,
     /// boolean, or numeric; Choice has <= 255 options; Score has between
     /// `MIN_SCORE_LEVELS` and `MAX_SCORE_LEVELS` levels; questions map is
     /// non-empty and ids are non-empty.
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate_issues(&self) -> Vec<ValidationIssue> {
+        let mut issues = Vec::new();
         if self.model.trim().is_empty() {
-            return Err(Error::Request("`model` must be a non-empty string".into()));
+            issues.push(ValidationIssue::value_error(
+                vec!["body".into(), "model".into()],
+                "`model` must be a non-empty string",
+            ));
         }
         if self.questions.is_empty() {
-            return Err(Error::Request(
-                "`questions` must contain at least one question".into(),
+            issues.push(ValidationIssue::value_error(
+                vec!["body".into(), "questions".into()],
+                "`questions` must contain at least one question",
+            ));
+        }
+        if !is_structural_json(&self.state.0) {
+            issues.push(ValidationIssue::type_error(
+                vec!["body".into(), "state".into()],
+                "`state` must be a string, object, or array",
             ));
         }
         for (id, q) in &self.questions {
+            let mut base = vec![
+                LocationSegment::key("body"),
+                LocationSegment::key("questions"),
+                LocationSegment::key(id.clone()),
+            ];
             if id.trim().is_empty() {
-                return Err(Error::Request("question ids must be non-empty".into()));
+                issues.push(ValidationIssue::value_error(
+                    base.clone(),
+                    "question ids must be non-empty",
+                ));
             }
-            validate_state(&self.state.0)?;
-            validate_instruction(q.instructions().as_value())?;
+            if !is_structural_json(q.instructions().as_value()) {
+                let mut loc = base.clone();
+                loc.push(LocationSegment::key("instructions"));
+                issues.push(ValidationIssue::type_error(
+                    loc,
+                    "`instructions` must be a string, object, or array",
+                ));
+            }
             match q {
-                Question::Choice { criteria, .. } => {
-                    if criteria.len() > MAX_CHOICE_OPTIONS {
-                        return Err(Error::Request(format!(
+                Question::Choice { criteria, .. } if criteria.len() > MAX_CHOICE_OPTIONS => {
+                    base.push(LocationSegment::key("criteria"));
+                    issues.push(ValidationIssue::value_error(
+                        base,
+                        format!(
                             "Choice `{id}` has {} options; the Jev contract allows at most {MAX_CHOICE_OPTIONS}",
                             criteria.len()
-                        )));
-                    }
+                        ),
+                    ));
                 }
-                Question::Score { criteria, .. } => {
-                    if criteria.len() < MIN_SCORE_LEVELS || criteria.len() > MAX_SCORE_LEVELS {
-                        return Err(Error::Request(format!(
+                Question::Score { criteria, .. }
+                    if criteria.len() < MIN_SCORE_LEVELS || criteria.len() > MAX_SCORE_LEVELS =>
+                {
+                    base.push(LocationSegment::key("criteria"));
+                    issues.push(ValidationIssue::value_error(
+                        base,
+                        format!(
                             "Score `{id}` has {} levels; the Jev contract requires between {MIN_SCORE_LEVELS} and {MAX_SCORE_LEVELS}",
                             criteria.len()
-                        )));
-                    }
+                        ),
+                    ));
                 }
-                Question::Noul { .. } => {}
+                _ => {}
             }
+        }
+        issues
+    }
+
+    /// Validate the request against the Jev contract.
+    ///
+    /// Kept as a thin wrapper for engine/internal callers; the API uses
+    /// [`SystemOneRequest::validate_issues`] to report structured locations.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(issue) = self.validate_issues().into_iter().next() {
+            return Err(Error::Request(issue.msg));
         }
         Ok(())
     }
 }
 
-fn validate_state(v: &serde_json::Value) -> Result<()> {
-    if v.is_string() || v.is_object() || v.is_array() {
-        Ok(())
-    } else {
-        Err(Error::Request(
-            "`state` must be a string, object, or array".into(),
-        ))
-    }
-}
-
-fn validate_instruction(v: &serde_json::Value) -> Result<()> {
-    if v.is_string() || v.is_object() || v.is_array() {
-        Ok(())
-    } else {
-        Err(Error::Request(
-            "`instructions` must be a string, object, or array".into(),
-        ))
-    }
+fn is_structural_json(v: &serde_json::Value) -> bool {
+    v.is_string() || v.is_object() || v.is_array()
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +425,83 @@ mod tests {
         });
         let req: SystemOneRequest = serde_json::from_value(json).unwrap();
         assert!(req.validate().is_err());
+        let issues = req.validate_issues();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&issues[0].loc).unwrap(),
+            serde_json::json!(["body", "state"])
+        );
+    }
+
+    #[test]
+    fn reports_validation_issue_locations() {
+        let mut req = sample_request();
+        req.model = "  ".into();
+        req.questions.insert(
+            "".into(),
+            Question::Noul {
+                instructions: Instructions(serde_json::json!(7)),
+                criteria: None,
+            },
+        );
+        req.questions.insert(
+            "tiny".into(),
+            Question::Score {
+                instructions: Instructions(serde_json::json!("rate")),
+                criteria: vec!["only".into()],
+            },
+        );
+        let issues = req.validate_issues();
+        let locs: Vec<serde_json::Value> = issues
+            .iter()
+            .map(|issue| serde_json::to_value(&issue.loc).unwrap())
+            .collect();
+        assert!(locs.contains(&serde_json::json!(["body", "model"])));
+        assert!(locs.contains(&serde_json::json!(["body", "questions", ""])));
+        assert!(locs.contains(&serde_json::json!([
+            "body",
+            "questions",
+            "",
+            "instructions"
+        ])));
+        assert!(locs.contains(&serde_json::json!([
+            "body",
+            "questions",
+            "tiny",
+            "criteria"
+        ])));
+    }
+
+    #[test]
+    fn reports_empty_questions_and_option_overflow() {
+        let mut req = sample_request();
+        req.questions.clear();
+        let issues = req.validate_issues();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&issues[0].loc).unwrap(),
+            serde_json::json!(["body", "questions"])
+        );
+
+        let mut req = sample_request();
+        let mut criteria = indexmap::IndexMap::new();
+        for i in 0..=MAX_CHOICE_OPTIONS {
+            criteria.insert(format!("opt{i}"), None);
+        }
+        req.questions.insert(
+            "big".into(),
+            Question::Choice {
+                instructions: Instructions(serde_json::json!("x")),
+                criteria,
+            },
+        );
+        let issues = req.validate_issues();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&issues[0].loc).unwrap(),
+            serde_json::json!(["body", "questions", "big", "criteria"])
+        );
+        assert_eq!(issues[0].ctx.as_ref().unwrap()["code"], "invalid_request");
     }
 
     #[test]

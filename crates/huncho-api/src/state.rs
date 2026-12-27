@@ -1,7 +1,12 @@
 //! Shared application state for the HTTP server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use axum::http::{header, HeaderMap};
+use std::hash::{Hash, Hasher};
 
 use huncho_core::engine::{Engine, EvalOptions, QualificationStatus, ServingQualificationToken};
 use tokio::sync::{RwLock, Semaphore};
@@ -356,12 +361,68 @@ impl Default for ModelRegistry {
     }
 }
 
+/// Fixed-window per-client rate limiter for the API.
+pub(crate) struct RateLimiter {
+    limit: u32,
+    window: Duration,
+    clients: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl RateLimiter {
+    fn new(limit: u32) -> Self {
+        RateLimiter {
+            limit,
+            window: Duration::from_secs(60),
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Account for one request, returning the Retry-After seconds when the
+    /// caller has exhausted its current window.
+    pub(crate) fn check(&self, key: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if clients.len() > 1024 {
+            clients.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+        }
+        let entry = clients.entry(key.to_string()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= self.window {
+            *entry = (now, 0);
+        }
+        if entry.1 >= self.limit {
+            let remaining = self.window.saturating_sub(now.duration_since(entry.0));
+            return Err(remaining.as_secs_f64().ceil().max(1.0) as u64);
+        }
+        entry.1 += 1;
+        Ok(())
+    }
+}
+
+fn client_key(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    if let Some(peer) = peer {
+        return format!("peer:{}", peer.ip());
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        auth.hash(&mut hasher);
+        return format!("token:{:016x}", hasher.finish());
+    }
+    "anonymous".into()
+}
+
 /// The state shared across request handlers.
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub registry: Arc<RwLock<ModelRegistry>>,
     pub metrics: Arc<Metrics>,
+    pub(crate) rate_limiter: Option<Arc<RateLimiter>>,
     /// Time the server started.
     pub started: std::time::Instant,
 }
@@ -392,6 +453,17 @@ impl AppState {
         }
     }
 
+    pub(crate) fn check_rate_limit(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+    ) -> Result<(), u64> {
+        match &self.rate_limiter {
+            Some(limiter) => limiter.check(&client_key(headers, peer)),
+            None => Ok(()),
+        }
+    }
+
     pub fn new(config: ServerConfig, mut registry: ModelRegistry, metrics: Metrics) -> AppState {
         registry.configure_queue(
             config.max_queued_per_model,
@@ -407,10 +479,13 @@ impl AppState {
                 .filter(|_| !config.prefix_cache)
                 .map(|(rows, tokens)| (rows, config.batch_wait_ms, tokens)),
         );
+        let rate_limiter = (config.rate_limit_per_minute > 0)
+            .then(|| Arc::new(RateLimiter::new(config.rate_limit_per_minute)));
         AppState {
             config: Arc::new(config),
             registry: Arc::new(RwLock::new(registry)),
             metrics: Arc::new(metrics),
+            rate_limiter,
             started: std::time::Instant::now(),
         }
     }

@@ -1,24 +1,32 @@
 //! HTTP routes for the `huncho` API.
 
+use std::error::Error as _;
+use std::io::Read;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::HttpBody;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::body::{to_bytes, Body, HttpBody};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use bytes::Bytes;
+use http_body_util::LengthLimitError;
+use serde::Serialize;
+use serde_json::Value;
+use serde_path_to_error::Segment;
 
 use huncho_core::contract::SystemOneRequest;
 use huncho_core::engine::{EvalOptions, EvalStats, PreparedEvaluation, QualificationStatus};
-use huncho_core::error::{Error, ErrorBody};
+use huncho_core::error::{Error, LocationSegment, ValidationIssue};
 
 use crate::auth::{check_auth, wants_extensions};
 use crate::coalesce::{self, JobResult, Join};
 use crate::config::ServerConfig;
+use crate::error::{detail_object, map_error, overloaded_status, validation_error};
 use crate::metrics::{GaugeGuard, Metrics};
 use crate::state::{AppState, ModelHandle};
 
@@ -34,6 +42,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/metrics", get(metrics))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
         .with_state(state);
     // Auth wraps the routed service as a whole rather than each route, so it
     // runs before routing and body extraction: rejections are identical for
@@ -50,7 +60,7 @@ async fn require_auth(
     next: Next,
 ) -> Response {
     if let Err(status) = check_auth(request.headers(), &config) {
-        let mut response = error_response(
+        let mut response = detail_object(
             status,
             "unauthorized",
             "invalid or missing Authorization header",
@@ -71,44 +81,88 @@ async fn require_auth(
 }
 
 // ---------------------------------------------------------------------------
+// Fallbacks
+// ---------------------------------------------------------------------------
+
+async fn not_found() -> Response {
+    detail_object(StatusCode::NOT_FOUND, "not_found", "route not found")
+}
+
+async fn method_not_allowed() -> Response {
+    detail_object(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "method not allowed",
+    )
+}
+
+// ---------------------------------------------------------------------------
 // POST /v1/systemone
 // ---------------------------------------------------------------------------
 
-/// The current serving contract is text/JSON only. Detect media explicitly so
-/// a multimodal model request never silently loses its images or video.
-#[derive(Deserialize)]
-struct InferenceRequest {
-    #[serde(flatten)]
-    request: SystemOneRequest,
-    images: Option<serde_json::Value>,
-    videos: Option<serde_json::Value>,
-}
-
-async fn systemone(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<InferenceRequest>,
-) -> Response {
-    if body.images.is_some() || body.videos.is_some() {
-        return error_response(
+async fn systemone(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    if let Err(retry_after) = state.check_rate_limit(&parts.headers, peer) {
+        let mut response = detail_object(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "rate limit exceeded",
+        );
+        let value = HeaderValue::from_str(&retry_after.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("1"));
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+        return response;
+    }
+    if !is_json_content_type(&parts.headers) {
+        return detail_object(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Content-Type must be application/json",
+        );
+    }
+    let encoding = match parse_content_encoding(&parts.headers) {
+        Ok(encoding) => encoding,
+        Err(response) => return *response,
+    };
+    let bytes = match read_body(body, encoding, content_length(&parts.headers)).await {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
+    };
+    let value: Value = match parse_json_body(&bytes) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    if let Some(response) = check_nesting_depth(&value) {
+        return *response;
+    }
+    let req = match deserialize_request(&value) {
+        Ok(req) => req,
+        Err(response) => return *response,
+    };
+    let issues = req.validate_issues();
+    if !issues.is_empty() {
+        return validation_error(issues);
+    }
+    if has_media(&value) {
+        return detail_object(
             StatusCode::BAD_REQUEST,
             "unsupported_media",
             "Huncho currently accepts text/JSON state only; images and videos are not supported",
         );
     }
-    let req = body.request;
 
     let model = req.model.clone();
     let start = Instant::now();
-    if let Err(error) = req.validate() {
-        return map_error(&error);
-    }
     // Clone a model handle, then release the registry before waiting or running
     // inference. Health, metadata and model management remain responsive.
     let engine = match state.resolve_model(&model).await {
         Ok(engine) => engine,
         Err(error) => {
-            return error_response(
+            return detail_object(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "model_unavailable",
                 &error.to_string(),
@@ -116,11 +170,7 @@ async fn systemone(
         }
     };
     let Some(engine) = engine else {
-        return error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "model_not_found",
-            &format!("unknown model `{model}`"),
-        );
+        return validation_error(vec![ValidationIssue::model_not_found(&model)]);
     };
     if state.config.cooperative_prefill
         && (!state.config.prefix_cache
@@ -144,12 +194,12 @@ async fn systemone(
     }
     let opts = engine.serving_options(
         &state.config,
-        wants_extensions(&headers) || state.config.default_extensions,
+        wants_extensions(&parts.headers) || state.config.default_extensions,
     );
     let qualification_tokens = match engine.serving_qualification_tokens(&state.config) {
         Ok(tokens) => tokens,
         Err(error) => {
-            return error_response(
+            return detail_object(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "model_unqualified",
                 &error.to_string(),
@@ -159,8 +209,8 @@ async fn systemone(
     let admission = match engine.admission.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
+            return detail_object(
+                overloaded_status(),
                 "queue_full",
                 "model inference queue is full",
             )
@@ -217,7 +267,7 @@ async fn systemone(
     if let Err(error) =
         qualification.validate_serving_qualification_tokens(&state.config, &qualification_tokens)
     {
-        return error_response(
+        return detail_object(
             StatusCode::SERVICE_UNAVAILABLE,
             "model_unqualified",
             &error.to_string(),
@@ -238,12 +288,12 @@ async fn systemone(
             (StatusCode::OK, Json(resp)).into_response()
         }
         JobResult::Finished(Err(error)) => map_error(error),
-        JobResult::Unavailable => error_response(
+        JobResult::Unavailable => detail_object(
             StatusCode::SERVICE_UNAVAILABLE,
             "model_unavailable",
             "model inference worker is unavailable",
         ),
-        JobResult::WorkerFailed => error_response(
+        JobResult::WorkerFailed => detail_object(
             StatusCode::INTERNAL_SERVER_ERROR,
             "inference_worker_failed",
             "model inference worker failed",
@@ -644,31 +694,346 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// Error helpers
+// Request body helpers
 // ---------------------------------------------------------------------------
 
-fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
-    let body = ErrorBody {
-        error: huncho_core::error::ErrorDetail {
-            code: code.to_string(),
-            message: message.to_string(),
-            details: None,
-        },
-    };
-    (status, Json(body)).into_response()
+/// TypeSafe's documented maximum body size: 32 MiB, applied to both the
+/// compressed and decompressed request body.
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum object/array nesting in `state`, `instructions`, and `criteria`.
+const MAX_NESTING_DEPTH: usize = 64;
+/// 2^23 bytes = 8 MiB maximum zstd back-reference window.
+const MAX_ZSTD_WINDOW_LOG: u32 = 23;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyEncoding {
+    Identity,
+    Gzip,
+    Zstd,
 }
 
-fn map_error(e: &Error) -> Response {
-    let (status, code) = match e {
-        Error::Request(_) => (StatusCode::BAD_REQUEST, e.code()),
-        Error::ModelNotFound(_) => (StatusCode::UNPROCESSABLE_ENTITY, e.code()),
-        Error::Package(_) => (StatusCode::UNPROCESSABLE_ENTITY, e.code()),
-        Error::Backend(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.code()),
-        Error::Unsupported(_) => (StatusCode::BAD_REQUEST, e.code()),
-        Error::Calibration(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.code()),
-        Error::Conformance(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.code()),
-        Error::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.code()),
-        Error::Json(_) => (StatusCode::BAD_REQUEST, e.code()),
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
     };
-    error_response(status, code, &e.to_string())
+    let media_type = value.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+fn parse_content_encoding(headers: &HeaderMap) -> Result<BodyEncoding, Box<Response>> {
+    let mut tokens = Vec::new();
+    for value in headers.get_all(header::CONTENT_ENCODING) {
+        let Ok(value) = value.to_str() else {
+            return Err(unsupported_content_encoding());
+        };
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.is_empty() {
+                return Err(unsupported_content_encoding());
+            }
+            tokens.push(token.to_ascii_lowercase());
+        }
+    }
+    match tokens.as_slice() {
+        [] => Ok(BodyEncoding::Identity),
+        [token] => match token.as_str() {
+            "gzip" | "x-gzip" => Ok(BodyEncoding::Gzip),
+            "zstd" => Ok(BodyEncoding::Zstd),
+            _ => Err(unsupported_content_encoding()),
+        },
+        _ => Err(unsupported_content_encoding()),
+    }
+}
+
+fn unsupported_content_encoding() -> Box<Response> {
+    Box::new(detail_object(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "unsupported_content_encoding",
+        "Content-Encoding must be absent or a single gzip, x-gzip, or zstd layer",
+    ))
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn payload_too_large() -> Box<Response> {
+    Box::new(detail_object(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        "request body exceeds the 32 MiB limit",
+    ))
+}
+
+fn invalid_request(message: &str) -> Box<Response> {
+    Box::new(detail_object(
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        message,
+    ))
+}
+
+async fn read_body(
+    body: Body,
+    encoding: BodyEncoding,
+    content_length: Option<u64>,
+) -> Result<Bytes, Box<Response>> {
+    if content_length.is_some_and(|length| length > MAX_BODY_BYTES as u64) {
+        return Err(payload_too_large());
+    }
+    let compressed = match to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if error
+                .source()
+                .is_some_and(|source| source.is::<LengthLimitError>())
+            {
+                return Err(payload_too_large());
+            }
+            return Err(invalid_request("failed to read request body"));
+        }
+    };
+    match encoding {
+        BodyEncoding::Identity => Ok(compressed),
+        BodyEncoding::Gzip => decompress_gzip(&compressed),
+        BodyEncoding::Zstd => decompress_zstd(&compressed),
+    }
+}
+
+fn decompress_gzip(bytes: &[u8]) -> Result<Bytes, Box<Response>> {
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut output = Vec::new();
+    decoder
+        .take((MAX_BODY_BYTES as u64) + 1)
+        .read_to_end(&mut output)
+        .map_err(|_| invalid_request("malformed gzip request body"))?;
+    if output.len() > MAX_BODY_BYTES {
+        return Err(payload_too_large());
+    }
+    Ok(Bytes::from(output))
+}
+
+fn decompress_zstd(bytes: &[u8]) -> Result<Bytes, Box<Response>> {
+    let mut decoder = zstd::stream::read::Decoder::new(bytes)
+        .map_err(|_| invalid_request("malformed zstd request body"))?;
+    decoder
+        .window_log_max(MAX_ZSTD_WINDOW_LOG)
+        .map_err(|_| invalid_request("malformed zstd request body"))?;
+    let mut output = Vec::new();
+    decoder
+        .take((MAX_BODY_BYTES as u64) + 1)
+        .read_to_end(&mut output)
+        .map_err(|_| invalid_request("malformed zstd request body"))?;
+    if output.len() > MAX_BODY_BYTES {
+        return Err(payload_too_large());
+    }
+    Ok(Bytes::from(output))
+}
+
+fn parse_json_body(bytes: &Bytes) -> Result<Value, Box<Response>> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(invalid_request(
+            "request body must not start with a UTF-8 BOM",
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| invalid_request("request body must be valid UTF-8"))?;
+    serde_json::from_str(text)
+        .map_err(|error| invalid_request(&format!("invalid JSON body: {error}")))
+}
+
+fn nesting_depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(nesting_depth).max().unwrap_or_default(),
+        Value::Object(map) => 1 + map.values().map(nesting_depth).max().unwrap_or_default(),
+        _ => 0,
+    }
+}
+
+fn check_nesting_depth(value: &Value) -> Option<Box<Response>> {
+    if let Some(state) = value.get("state") {
+        if nesting_depth(state) > MAX_NESTING_DEPTH {
+            return Some(invalid_request(&format!(
+                "`state` exceeds the maximum nesting depth of {MAX_NESTING_DEPTH}"
+            )));
+        }
+    }
+    if let Some(questions) = value.get("questions").and_then(Value::as_object) {
+        for (id, question) in questions {
+            if let Some(instructions) = question.get("instructions") {
+                if nesting_depth(instructions) > MAX_NESTING_DEPTH {
+                    return Some(invalid_request(&format!(
+                        "question `{id}` instructions exceed the maximum nesting depth of {MAX_NESTING_DEPTH}"
+                    )));
+                }
+            }
+            if let Some(criteria) = question.get("criteria") {
+                if nesting_depth(criteria) > MAX_NESTING_DEPTH {
+                    return Some(invalid_request(&format!(
+                        "question `{id}` criteria exceed the maximum nesting depth of {MAX_NESTING_DEPTH}"
+                    )));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn missing_issue(loc: Vec<LocationSegment>) -> ValidationIssue {
+    ValidationIssue::new(loc, "Field required", "missing", "invalid_request")
+}
+
+fn with_key(loc: &[LocationSegment], key: &str) -> Vec<LocationSegment> {
+    let mut loc = loc.to_vec();
+    loc.push(LocationSegment::key(key));
+    loc
+}
+
+fn shape_issues(value: &Value) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    let Some(root) = value.as_object() else {
+        issues.push(ValidationIssue::type_error(
+            vec!["body".into()],
+            "request body must be a JSON object",
+        ));
+        return issues;
+    };
+    let root_base = vec![LocationSegment::key("body")];
+    if !root.contains_key("state") {
+        issues.push(missing_issue(with_key(&root_base, "state")));
+    }
+    match root.get("model") {
+        None => issues.push(missing_issue(with_key(&root_base, "model"))),
+        Some(Value::String(_)) => {}
+        Some(_) => issues.push(ValidationIssue::type_error(
+            with_key(&root_base, "model"),
+            "`model` must be a string",
+        )),
+    }
+    match root.get("questions") {
+        None => issues.push(missing_issue(with_key(&root_base, "questions"))),
+        Some(Value::Object(questions)) => {
+            for (id, question) in questions {
+                check_question_shape(id, question, &mut issues);
+            }
+        }
+        Some(_) => issues.push(ValidationIssue::type_error(
+            with_key(&root_base, "questions"),
+            "`questions` must be an object",
+        )),
+    }
+    issues
+}
+
+fn check_question_shape(id: &str, question: &Value, issues: &mut Vec<ValidationIssue>) {
+    let base = vec![
+        LocationSegment::key("body"),
+        LocationSegment::key("questions"),
+        LocationSegment::key(id),
+    ];
+    let Some(question) = question.as_object() else {
+        issues.push(ValidationIssue::type_error(
+            base,
+            "question must be an object",
+        ));
+        return;
+    };
+    let kind = match question.get("type") {
+        None => {
+            issues.push(missing_issue(with_key(&base, "type")));
+            return;
+        }
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(_) => {
+            issues.push(ValidationIssue::type_error(
+                with_key(&base, "type"),
+                "`type` must be a string",
+            ));
+            return;
+        }
+    };
+    match kind {
+        "choice" | "score" | "noul" => {}
+        _ => {
+            issues.push(ValidationIssue::value_error(
+                with_key(&base, "type"),
+                format!("unknown question type `{kind}`"),
+            ));
+            return;
+        }
+    }
+    if !question.contains_key("instructions") {
+        issues.push(missing_issue(with_key(&base, "instructions")));
+    }
+    let criteria = with_key(&base, "criteria");
+    match kind {
+        "choice" => {
+            if let Some(criteria_value) = question.get("criteria") {
+                if !criteria_value.is_object() {
+                    issues.push(ValidationIssue::type_error(
+                        criteria,
+                        "`criteria` must be an object",
+                    ));
+                }
+            }
+        }
+        "score" => match question.get("criteria") {
+            None => issues.push(missing_issue(criteria)),
+            Some(Value::Array(_)) => {}
+            Some(_) => issues.push(ValidationIssue::type_error(
+                criteria,
+                "`criteria` must be an array",
+            )),
+        },
+        "noul" => {
+            if let Some(criteria_value) = question.get("criteria") {
+                if !criteria_value.is_null() && !criteria_value.is_object() {
+                    issues.push(ValidationIssue::type_error(
+                        criteria,
+                        "`criteria` must be an object",
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn deserialize_request(value: &Value) -> Result<SystemOneRequest, Box<Response>> {
+    let issues = shape_issues(value);
+    if !issues.is_empty() {
+        return Err(Box::new(validation_error(issues)));
+    }
+    serde_path_to_error::deserialize::<_, SystemOneRequest>(value).map_err(|error| {
+        let mut loc = vec![LocationSegment::key("body")];
+        for segment in error.path().iter() {
+            match segment {
+                Segment::Seq { index } => loc.push(LocationSegment::index(*index)),
+                Segment::Map { key } => loc.push(LocationSegment::key(key.clone())),
+                Segment::Enum { variant } => loc.push(LocationSegment::key(variant.clone())),
+                Segment::Unknown => {}
+            }
+        }
+        Box::new(validation_error(vec![ValidationIssue::new(
+            loc,
+            error.to_string(),
+            "value_error",
+            "invalid_request",
+        )]))
+    })
+}
+
+fn has_media(value: &Value) -> bool {
+    ["images", "videos"]
+        .iter()
+        .any(|key| value.get(*key).is_some_and(|media| !media.is_null()))
 }

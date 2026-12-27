@@ -169,7 +169,7 @@ fn actual_cpu_cold_reloads_requalify_frozen_vectors_and_fail_closed_on_changed_i
     std::fs::write(&golden, b"{}").unwrap();
     let (status, error) = http(&bind, "POST", "/v1/systemone", &request);
     assert_eq!(status, 503);
-    assert!(error["error"]["message"]
+    assert!(error["detail"]["message"]
         .as_str()
         .unwrap()
         .contains("pinned lazy input changed"));

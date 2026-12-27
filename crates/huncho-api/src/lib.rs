@@ -7,6 +7,7 @@ pub mod auth;
 mod batch;
 mod coalesce;
 pub mod config;
+pub mod error;
 pub mod metrics;
 mod replicas;
 pub mod residency;

@@ -19,5 +19,5 @@ mod response_cache;
 pub mod tensor;
 pub mod tokenizer;
 
-pub use error::{Error, ErrorBody, Result};
+pub use error::{Error, LocationSegment, Result, ValidationIssue};
 pub use manifest::{BackendId, Family, ModelManifest};

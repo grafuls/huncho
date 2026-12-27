@@ -64,9 +64,13 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = false)]
     pub extensions: bool,
 
-    /// Maximum waiting requests per model; overload returns HTTP 503. Zero disables waiting.
+    /// Maximum waiting requests per model; overload returns HTTP 529. Zero disables waiting.
     #[arg(long, default_value = "32", env = "HUNCHO_MAX_QUEUED_PER_MODEL")]
     pub max_queued_per_model: u16,
+
+    /// Per-client fixed-window request limit per minute (0 disables). Exceeded requests return HTTP 429.
+    #[arg(long, default_value = "0", env = "HUNCHO_RATE_LIMIT_PER_MINUTE")]
+    pub rate_limit_per_minute: u32,
 
     /// Independent CPU contexts sharing immutable weights (1–8). Every context
     /// must pass complete labeled startup qualification against pinned goldens.
@@ -695,6 +699,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         metrics: true,
         default_extensions: args.extensions,
         max_queued_per_model: args.max_queued_per_model,
+        rate_limit_per_minute: args.rate_limit_per_minute,
         max_prepared_per_model: args.max_prepared_per_model,
         coalesce_bytes: args.coalesce_bytes,
         prefix_cache: args.prefix_cache,
