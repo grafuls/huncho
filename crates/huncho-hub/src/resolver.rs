@@ -1808,4 +1808,114 @@ mod tests {
         std::fs::write(&config, "{}").unwrap();
         assert_eq!(snapshot_root(&config).unwrap(), root);
     }
+
+    #[test]
+    fn manifest_artifact_path_traversal_is_rejected_as_package_error() {
+        let cache = tempfile::tempdir().unwrap();
+        let commit = "9999999999999999999999999999999999999999";
+        let repo_dir = cache.path().join("models--fixture--package");
+        let snapshot = repo_dir.join("snapshots").join(commit);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let mut value = minimal_manifest_json("traversal");
+        value["backbone"]["artifacts"]["onnx"] =
+            serde_json::json!([{"path": "../../escaped.bin", "dtype": "fp32"}]);
+        std::fs::write(
+            snapshot.join("huncho-model.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        for file in ["tokenizer.json", "head.safetensors", "golden.json"] {
+            std::fs::write(snapshot.join(file), []).unwrap();
+        }
+        // The file `join("../../escaped.bin")` would resolve to, outside the snapshot.
+        let escaped = repo_dir.join("escaped.bin");
+        std::fs::write(&escaped, b"planted").unwrap();
+
+        let opts = ResolveOptions {
+            revision: Some(commit.into()),
+            cache_dir: Some(cache.path().into()),
+            local_files_only: true,
+            fetch_golden: true,
+            show_progress: false,
+            ..Default::default()
+        };
+        let err =
+            resolve_auto("fixture/package", Some("fp32"), &[BackendId::Onnx], &opts).unwrap_err();
+        assert!(matches!(err, HubError::Package(_)), "got {err:?}");
+        assert!(err.to_string().contains("escaped.bin"), "got {err}");
+        assert_eq!(std::fs::read(&escaped).unwrap(), b"planted");
+        assert!(!cache.path().join("escaped.bin").exists());
+        assert!(!cache.path().join("escaped.bin.incomplete").exists());
+        assert!(!repo_dir.join("escaped.bin.incomplete").exists());
+        assert!(!snapshot.join("escaped.bin").exists());
+    }
+
+    #[test]
+    fn manifest_nested_artifact_path_inside_snapshot_still_resolves() {
+        let cache = tempfile::tempdir().unwrap();
+        let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let repo_dir = cache.path().join("models--fixture--package");
+        let snapshot = repo_dir.join("snapshots").join(commit);
+        std::fs::create_dir_all(snapshot.join("encoder")).unwrap();
+        let mut value = minimal_manifest_json("nested");
+        value["backbone"]["artifacts"]["onnx"] =
+            serde_json::json!([{"path": "encoder/model.onnx", "dtype": "fp32"}]);
+        std::fs::write(
+            snapshot.join("huncho-model.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        for file in [
+            "encoder/model.onnx",
+            "tokenizer.json",
+            "head.safetensors",
+            "golden.json",
+        ] {
+            std::fs::write(snapshot.join(file), []).unwrap();
+        }
+        let opts = ResolveOptions {
+            revision: Some(commit.into()),
+            cache_dir: Some(cache.path().into()),
+            local_files_only: true,
+            fetch_golden: true,
+            show_progress: false,
+            ..Default::default()
+        };
+        let resolved =
+            resolve_auto("fixture/package", Some("fp32"), &[BackendId::Onnx], &opts).unwrap();
+        assert_eq!(resolved.manifest_path, snapshot.join("huncho-model.json"));
+    }
+
+    #[test]
+    fn base_weight_shards_from_index_reject_traversal() {
+        let cache = tempfile::tempdir().unwrap();
+        let commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let repo_dir = cache.path().join("models--fixture--base");
+        let snapshot = repo_dir.join("snapshots").join(commit);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(
+            snapshot.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "weight_map": { "x": "../../escaped.safetensors" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let escaped = repo_dir.join("escaped.safetensors");
+        std::fs::write(&escaped, b"planted").unwrap();
+        let opts = ResolveOptions {
+            revision: Some(commit.into()),
+            cache_dir: Some(cache.path().into()),
+            local_files_only: true,
+            show_progress: false,
+            ..Default::default()
+        };
+        let err = download_base_weights("fixture/base", commit, &opts).unwrap_err();
+        assert!(matches!(err, HubError::Package(_)), "got {err:?}");
+        assert!(err.to_string().contains("escaped.safetensors"), "got {err}");
+        assert_eq!(std::fs::read(&escaped).unwrap(), b"planted");
+        assert!(!cache.path().join("escaped.safetensors").exists());
+        assert!(!cache.path().join("escaped.safetensors.incomplete").exists());
+        assert!(!repo_dir.join("escaped.safetensors.incomplete").exists());
+    }
 }
