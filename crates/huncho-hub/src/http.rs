@@ -19,7 +19,7 @@
 //! resolved commit the transfer is skipped on subsequent runs.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use reqwest::blocking::{Client, Response};
@@ -53,6 +53,7 @@ pub fn download_file(
     revision: Option<String>,
     opts: &ResolveOptions,
 ) -> Result<PathBuf> {
+    relative_artifact(filename)?;
     let cache = cache_dir(opts);
     let rev = revision.unwrap_or_else(|| DEFAULT_REVISION.to_string());
 
@@ -116,10 +117,12 @@ fn blocking_download(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
-    let dest = snapshot_dir(cache, repo, &commit).join(filename);
+    let snapshot = snapshot_dir(cache, repo, &commit);
+    let dest = snapshot.join(relative_artifact(filename)?);
     // Reuse the snapshot path as the cache: if the resolved commit already has
     // this file, there is nothing to download.
     if dest.exists() {
+        ensure_within_snapshot(&snapshot, &dest)?;
         return Ok(dest);
     }
 
@@ -188,6 +191,7 @@ fn blocking_download(
 
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
+    ensure_within_snapshot(&snapshot, parent)?;
 
     let progress = opts
         .show_progress
@@ -237,8 +241,10 @@ fn local_cached_file(cache: &Path, repo: &str, rev: &str, filename: &str) -> Res
             "`{repo}` is not cached locally (local_files_only), cannot resolve `{filename}`"
         ))
     })?;
-    let dest = snapshot_dir(cache, repo, &commit).join(filename);
+    let snapshot = snapshot_dir(cache, repo, &commit);
+    let dest = snapshot.join(relative_artifact(filename)?);
     if dest.exists() {
+        ensure_within_snapshot(&snapshot, &dest)?;
         Ok(dest)
     } else {
         Err(HubError::Package(format!(
@@ -314,6 +320,43 @@ fn repo_folder(repo: &str) -> String {
 
 fn snapshot_dir(cache: &Path, repo: &str, commit: &str) -> PathBuf {
     cache.join(repo_folder(repo)).join("snapshots").join(commit)
+}
+
+/// Validate a manifest- or index-declared artifact filename as a relative path
+/// that can only stay inside the snapshot directory. Rejects empty paths,
+/// backslashes (Windows separators), and any component that is not a plain
+/// `Normal` component (so `.`, `..`, absolute paths and Windows prefixes are
+/// refused). Mirrors `crates/huncho-backend/src/vllm.rs` `relative_file` and
+/// the backslash rejection in `crate::clef::shard_names`.
+fn relative_artifact(filename: &str) -> Result<PathBuf> {
+    let path = Path::new(filename);
+    let has_dot_segment = filename.split('/').any(|segment| segment == ".");
+    if path.as_os_str().is_empty()
+        || filename.contains('\\')
+        || has_dot_segment
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(HubError::Package(format!(
+            "artifact path `{filename}` must stay inside its snapshot directory"
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Canonicalize `target` and require it to resolve inside `snapshot`, defeating
+/// symlinked subdirectories that redirect a write outside the snapshot tree.
+fn ensure_within_snapshot(snapshot: &Path, target: &Path) -> Result<()> {
+    let root = snapshot.canonicalize()?;
+    let resolved = target.canonicalize()?;
+    if !resolved.starts_with(&root) {
+        return Err(HubError::Package(format!(
+            "artifact path `{}` escapes its snapshot directory",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 fn temp_path(dest: &Path) -> PathBuf {
@@ -420,5 +463,120 @@ mod tests {
         assert!(is_commit_hash("55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851"));
         assert!(!is_commit_hash("main"));
         assert!(!is_commit_hash("deadbeef"));
+    }
+
+    fn local_only_opts(cache: &Path, commit: &str) -> ResolveOptions {
+        ResolveOptions {
+            revision: Some(commit.to_string()),
+            cache_dir: Some(cache.to_path_buf()),
+            local_files_only: true,
+            show_progress: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_artifact_filenames() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../escape.bin",
+            "../../escape.bin",
+            "a/../../escape.bin",
+            "a/./b",
+            "/etc/passwd",
+            "a\\..\\b",
+        ] {
+            let err = relative_artifact(name).unwrap_err();
+            assert!(
+                matches!(err, HubError::Package(_)),
+                "`{name}` must produce a Package error, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_nested_relative_artifact_filenames() {
+        let snapshot = Path::new("/cache/models--o--r/snapshots/abc");
+        for name in ["model.onnx", "encoder/config.json", "sub/dir/file.bin"] {
+            assert_eq!(
+                snapshot.join(relative_artifact(name).unwrap()),
+                snapshot.join(name)
+            );
+        }
+    }
+
+    #[test]
+    fn local_cached_file_rejects_traversal_as_package_error() {
+        let cache = tempfile::tempdir().unwrap();
+        let commit = "6666666666666666666666666666666666666666";
+        let repo_dir = cache.path().join("models--fixture--pkg");
+        let snapshot = repo_dir.join("snapshots").join(commit);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        // A file that `join("../../escape.bin")` resolves to, outside the snapshot.
+        let outside = repo_dir.join("escape.bin");
+        std::fs::write(&outside, b"planted").unwrap();
+        let opts = local_only_opts(cache.path(), commit);
+        let err = download_file(
+            "fixture/pkg",
+            "../../escape.bin",
+            Some(commit.into()),
+            &opts,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HubError::Package(_)), "got {err:?}");
+        assert!(err.to_string().contains("escape.bin"), "got {err}");
+        assert!(!cache.path().join("escape.bin").exists());
+        assert!(!cache.path().join("escape.bin.incomplete").exists());
+        assert!(!snapshot.join("escape.bin").exists());
+        assert!(!repo_dir.join("escape.bin.incomplete").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_canonical_escape_via_symlinked_subdir() {
+        use std::os::unix::fs::symlink;
+        let cache = tempfile::tempdir().unwrap();
+        let commit = "7777777777777777777777777777777777777777";
+        let snapshot = cache
+            .path()
+            .join("models--fixture--pkg/snapshots")
+            .join(commit);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("tokenizer.json"), b"{}").unwrap();
+        symlink(outside.path(), snapshot.join("sub")).unwrap();
+        let opts = local_only_opts(cache.path(), commit);
+        let err = download_file(
+            "fixture/pkg",
+            "sub/tokenizer.json",
+            Some(commit.into()),
+            &opts,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HubError::Package(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn local_cached_file_accepts_nested_relative_path() {
+        let cache = tempfile::tempdir().unwrap();
+        let commit = "8888888888888888888888888888888888888888";
+        let snapshot = cache
+            .path()
+            .join("models--fixture--pkg/snapshots")
+            .join(commit);
+        let nested = snapshot.join("encoder/model.onnx");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"weights").unwrap();
+        let opts = local_only_opts(cache.path(), commit);
+        let got = download_file(
+            "fixture/pkg",
+            "encoder/model.onnx",
+            Some(commit.into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(got, nested);
     }
 }
